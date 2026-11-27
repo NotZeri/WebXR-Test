@@ -2279,15 +2279,6 @@ class SystemViewer {
   walkUpdate(delta) {
     const walk = this.walk;
     const up = walk.p.clone().normalize();
-    // In VR you fly where you look: the headset's view (yaw and pitch in the
-    // body's frame) becomes the walker's heading, before the movement math.
-    if (this.xr?.headForwardWorld) {
-      const full = this.xr.headForwardWorld.clone().applyQuaternion(walk.body.group.quaternion.clone().invert()).normalize();
-      walk.pitch = Math.asin(THREE.MathUtils.clamp(full.dot(up), -1, 1));
-      walk.forward.copy(full).addScaledVector(up, -full.dot(up)).normalize();
-    }
-    // Keep the heading tangent to the sphere.
-    walk.forward.addScaledVector(up, -walk.forward.dot(up)).normalize();
     let ahead = 0, side = 0;
     if (this.keys.has('w')) ahead += 1;
     if (this.keys.has('s')) ahead -= 1;
@@ -2295,6 +2286,21 @@ class SystemViewer {
     if (this.keys.has('a')) side -= 1;
     const boost = walk.speedScale * (walk.flying ? 30 : walk.speedMps * (this.keys.has('shift') ? 4 : 1));
     const moving = ahead || side;
+    // VR: the view drives where you move, never the walker's stored heading.
+    // If the heading (and the rig built on it) chased your glance, every look
+    // aside while walking would pivot the world under your feet — the room
+    // spins and your stride slides off course. So movement is head-relative
+    // while the stick is held, and walk.forward only stays tangent to the
+    // ground, exactly like on the PC.
+    let heading = walk.forward, pitch = walk.pitch;
+    if (this.xr?.headForwardWorld) {
+      const full = this.xr.headForwardWorld.clone().applyQuaternion(walk.body.group.quaternion.clone().invert()).normalize();
+      if (walk.flying) walk.pitch = pitch = Math.asin(THREE.MathUtils.clamp(full.dot(up), -1, 1));
+      if (moving || (walk.flying && (this.keys.has(' ') || this.keys.has('shift'))))
+        heading = full.clone().addScaledVector(up, -full.dot(up)).normalize();
+    }
+    // Keep the heading tangent to the sphere.
+    walk.forward.addScaledVector(up, -walk.forward.dot(up)).normalize();
     if (walk.flying) {
       // View-relative flight: W/S along the look direction, A/D strafe,
       // Space rises, Shift sinks; altitude stays above the ground.
@@ -2303,18 +2309,18 @@ class SystemViewer {
       if (this.keys.has('shift')) lift -= 1;
       if (moving || lift) {
         if (moving) {
-          const right = new THREE.Vector3().crossVectors(walk.forward, up);
-          const horizontal = walk.forward.clone().multiplyScalar(Math.cos(walk.pitch) * ahead).addScaledVector(right, side);
+          const right = new THREE.Vector3().crossVectors(heading, up);
+          const horizontal = heading.clone().multiplyScalar(Math.cos(pitch) * ahead).addScaledVector(right, side);
           const nextDir = up.clone().addScaledVector(horizontal.normalize(), boost * delta / walk.radiusM).normalize();
           walk.terrainR = this.terrainRadius(nextDir);
           walk.p.copy(nextDir).multiplyScalar(walk.terrainR);
         }
-        walk.z += (Math.sin(walk.pitch) * ahead + lift) * boost * delta / walk.radiusM;
+        walk.z += (Math.sin(pitch) * ahead + lift) * boost * delta / walk.radiusM;
         if (walk.z <= 0) this.landFromFlight();
       }
     } else if (moving) {
-      const right = new THREE.Vector3().crossVectors(walk.forward, up);
-      const move = walk.forward.clone().multiplyScalar(ahead).addScaledVector(right, side);
+      const right = new THREE.Vector3().crossVectors(heading, up);
+      const move = heading.clone().multiplyScalar(ahead).addScaledVector(right, side);
       move.normalize().multiplyScalar(boost * delta / walk.radiusM);
       const nextDir = up.clone().add(move).normalize();
       walk.terrainR = this.terrainRadius(nextDir);
@@ -3957,10 +3963,10 @@ class SystemViewer {
       if (xr.menuHover) { xr.menuHover.userData.def.action(); this.xrRefreshMenu(); }
       else if (this.xrAim?.hit) {
         // Land straight at the aimed marker — no approach flight.
-        const aim = this.xrAim;
+        const hit = this.xrAim.hit;
         this.xrAim = null;
-        const landing = aim.hit.dir.clone().applyQuaternion(aim.body.group.quaternion.clone().invert()).normalize();
-        this.enterWalk(aim.body.definition.id, null, landing);
+        const landing = hit.dir.clone().applyQuaternion(hit.body.group.quaternion.clone().invert()).normalize();
+        this.enterWalk(hit.body.definition.id, null, landing);
       }
       else if (this.walk) this.toggleFlight();
     }
@@ -4068,7 +4074,7 @@ class SystemViewer {
       marker.visible = true;
       marker.position.copy(this.xrAim.hit.point);
       marker.quaternion.setFromUnitVectors(WORLD_UP, this.xrAim.hit.dir);
-      marker.scale.setScalar(this.xrAim.body.group.scale.x * .006);
+      marker.scale.setScalar(this.xrAim.hit.body.group.scale.x * .006);
     } else marker.visible = false;
   }
 
@@ -4118,25 +4124,29 @@ class SystemViewer {
     if (!aim) return null;
     const ray = this.xrControllerRay(this.xr.hands.right) || this.xrHeadRay();
     if (!ray) return null;
-    const center = aim.body.group.position;
-    const radius = aim.body.group.scale.x * 1.002;
-    _xrA.subVectors(ray.origin, center);
-    const b = _xrA.dot(ray.direction);
-    const c = _xrA.lengthSq() - radius * radius;
-    const disc = b * b - c;
-    if (disc < 0) return null;
-    const t = -b - Math.sqrt(disc);
-    if (t <= 0) return null;
-    const point = ray.origin.clone().addScaledVector(ray.direction, t);
-    return { point, dir: point.clone().sub(center).normalize() };
+    // Any solid world in the sky is a landing target, not just the focused
+    // one — point at the moon, land on the moon.
+    let best = null;
+    for (const body of this.bodies.values()) {
+      if (body.definition.type === 'Star') continue;
+      const center = body.group.position;
+      const radius = body.group.scale.x * 1.002;
+      _xrA.subVectors(ray.origin, center);
+      const b = _xrA.dot(ray.direction);
+      const c = _xrA.lengthSq() - radius * radius;
+      const disc = b * b - c;
+      if (disc < 0) continue;
+      const t = -b - Math.sqrt(disc);
+      if (t <= 0 || (best && t >= best.t)) continue;
+      const point = ray.origin.clone().addScaledVector(ray.direction, t);
+      best = { t, body, point, dir: point.clone().sub(center).normalize() };
+    }
+    return best;
   }
 
   startAim() {
-    const id = this.mode !== 'system' && this.bodies.get(this.mode)?.definition.type !== 'Star' ? this.mode : 'home';
-    const body = this.bodies.get(id);
-    if (!body || body.definition.type === 'Star') { statusEl.textContent = 'No place to land in view.'; return; }
-    this.xrAim = { body, hit: null };
-    statusEl.textContent = `Aim the right hand at ${bodyName(body.definition)} and pull the trigger to land · B cancels`;
+    this.xrAim = { hit: null };
+    statusEl.textContent = 'Aim the right hand at any world and pull the trigger to land · B cancels';
     this.invalidate();
   }
 
@@ -4151,7 +4161,8 @@ class SystemViewer {
         { label: () => 'Overview', action: () => this.overview() },
         { label: () => 'Tour', action: () => { if (this.walk) this.exitWalk(); this.interactive = false; this.resumeTour(); } },
         { label: () => this.walk ? 'Leave surface' : 'Land here', action: () => { if (this.walk) this.exitWalk(); else this.startAim(); } },
-        ...this.system.bodies.map(definition => ({ label: () => `Fly: ${bodyName(definition)}`, action: () => { if (this.walk) this.exitWalk(); this.select(definition.id).catch(() => {}); } })),
+        ...this.system.bodies.filter(definition => definition.type !== 'Star')
+          .map(definition => ({ label: () => `Land: ${bodyName(definition)}`, action: () => this.enterWalk(definition.id) })),
         { label: () => 'Exit VR', action: () => xr.session.end() },
         { label: () => 'Display ▸', action: () => { xr.page = 1; } }
       ]},
