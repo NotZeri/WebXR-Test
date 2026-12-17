@@ -127,7 +127,7 @@ body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -w
       <span>Bucket open / curl</span><span>U / O</span>
       <span>Camera</span><span>drag + wheel</span>
     </div>
-    <div class="hint">Dig with the boom/stick, curl the bucket (<b>O</b>) through the dirt to scoop a load, swing with Q / E, then open the bucket (<b>U</b>) to dump it. In VR, hold the right controller trigger and scrape the shovel blade through the soil. Stone is bedrock — it can’t be dug.</div>
+    <div class="hint">Dig with the boom/stick, curl the bucket (<b>O</b>) through the dirt to scoop a load, swing with Q / E, then open the bucket (<b>U</b>) to dump it. In VR, use the left joystick to move and right joystick to turn. Squeeze the right grip to take the shovel from your hip; hold its trigger to dig and push loose dirt clods. Release the grip to return it to your hip. Stone is bedrock — it can’t be dug.</div>
   </div>
 
   <div id="toast"></div>
@@ -59381,6 +59381,11 @@ const scene = new Scene();
 scene.fog = new Fog(0xc9def0, 130, 420);
 
 const camera = new PerspectiveCamera(50, 1, 0.1, 600);
+// XR player rig: 1.25x makes the player feel larger relative to the machinery/world.
+const xrRig = new Group();
+xrRig.scale.setScalar(1.25);
+xrRig.add(camera);
+scene.add(xrRig);
 
 // gradient sky dome
 {
@@ -60099,6 +60104,32 @@ const Dirt = {
     SFX.weld();
   },
 
+  shovelInteract(point, velocity) {
+    const speed = velocity.length();
+    if (speed < 0.12) return;
+    const reach = 0.42;
+    const impulse = Math.min(speed * 0.18, 2.2);
+    for (let i = 0; i < this.MAX; i++) {
+      const st = this.state[i];
+      if (st !== this.ST.AWAKE && st !== this.ST.SLEEP) continue;
+      const dx = this.px[i] - point.x, dy = this.py[i] - point.y, dz = this.pz[i] - point.z;
+      const rr = reach + this.size[i] * 0.65;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > rr * rr) continue;
+      if (st === this.ST.SLEEP) this.wake(i);
+      const d = Math.sqrt(d2) || 0.001;
+      const nx = dx / d, ny = dy / d, nz = dz / d;
+      const push = impulse * (1 - Math.min(1, d / rr));
+      this.vx[i] += velocity.x * 0.12 + nx * push;
+      this.vy[i] += Math.max(0, velocity.y) * 0.08 + ny * push + 0.12;
+      this.vz[i] += velocity.z * 0.12 + nz * push;
+      this.px[i] += nx * push * 0.025;
+      this.py[i] += ny * push * 0.025;
+      this.pz[i] += nz * push * 0.025;
+      this.supClod[i] = 0; this.restTerra[i] = 0;
+    }
+  },
+
   reset() {
     for (let i = 0; i < this.MAX; i++) if (this.state[i] !== this.ST.FREE) this.free(i);
     this.awakeCount = this.sleepCount = this.capturedCount = 0;
@@ -60141,6 +60172,7 @@ const Dirt = {
     const colliders = [];
     if (!bucketCurled) colliders.push({ p: E.tipWorld, v: E.tipVel, r: 1.05 });
     colliders.push({ p: E.stickWorld, v: E.stickVel, r: 0.85 });
+    if (VRTool.active && VRTool.shovelHeld) colliders.push({ p: VRTool.tip, v: VRTool.velocity, r: 0.34 });
 
     const tipSpeed = E.tipVel.length();
     const mach = E.pos, machVel = E.machineVel;
@@ -60180,6 +60212,10 @@ const Dirt = {
       if (st === this.ST.SLEEP) {
         this.sleepT[i] += dt;
         // wake on nearby active bucket or passing machine
+        if (VRTool.active && VRTool.shovelHeld && VRTool.velocity.lengthSq() > 0.08) {
+          const sx = this.px[i] - VRTool.tip.x, sy = this.py[i] - VRTool.tip.y, sz = this.pz[i] - VRTool.tip.z;
+          if (sx * sx + sy * sy + sz * sz < 1.5) this.wake(i);
+        }
         if (tipSpeed > 1.5) {
           const dx = this.px[i] - E.tipWorld.x, dz = this.pz[i] - E.tipWorld.z;
           if (dx * dx + dz * dz < 4.8) this.wake(i);
@@ -60454,10 +60490,27 @@ const Dust = {
 const VRTool = {
   available: false, active: false, controller: null, grip: null, controllers: [], grips: [],
   shovel: null, tip: new Vector3(), previousTip: new Vector3(),
-  velocity: new Vector3(), hasPrevious: false, triggerHeld: false,
+  velocity: new Vector3(), hasPrevious: false, triggerHeld: false, held: false,
+  hipHolder: null, xrCamera: null, worldRoot: null, baseSpace: null,
+  moveX: 0, moveZ: 0, yaw: 0, turnCooldown: 0,
+  applyReferenceOffset() {
+    if (!this.baseSpace || !renderer.xr.isPresenting) return;
+    const half = this.yaw * 0.5;
+    const orientation = { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
+    const c = Math.cos(this.yaw), sn = Math.sin(this.yaw);
+    const px = -(this.moveX * c - this.moveZ * sn);
+    const pz = -(this.moveX * sn + this.moveZ * c);
+    const offset = new XRRigidTransform({ x: px, y: 0, z: pz }, orientation);
+    renderer.xr.setReferenceSpace(this.baseSpace.getOffsetReferenceSpace(offset));
+  },
   async init() {
     renderer.xr.enabled = true;
     renderer.xr.setReferenceSpaceType('local-floor');
+    // Keep the environment together so VR scale can make the player feel larger.
+    this.worldRoot = new Group();
+    const existing = scene.children.slice();
+    for (const child of existing) this.worldRoot.attach(child);
+    scene.add(this.worldRoot);
     this.available = !!(navigator.xr && navigator.xr.isSessionSupported);
     const button = document.getElementById('vrBtn');
     if (!this.available) {
@@ -60470,106 +60523,149 @@ const VRTool = {
       button.disabled = !supported;
       button.title = supported ? 'Enter VR using a compatible headset' : 'No immersive VR headset/browser detected';
       if (!supported) button.textContent = 'VR UNAVAILABLE';
-    } catch (e) {
-      button.disabled = true;
-      button.textContent = 'VR UNAVAILABLE';
-    }
+    } catch (e) { button.disabled = true; button.textContent = 'VR UNAVAILABLE'; }
 
     for (let i = 0; i < 2; i++) {
       const controller = renderer.xr.getController(i);
       const grip = renderer.xr.getControllerGrip(i);
-      this.controllers.push(controller);
-      this.grips.push(grip);
-      scene.add(controller);
-      scene.add(grip);
+      this.controllers.push(controller); this.grips.push(grip);
+      scene.add(controller); scene.add(grip);
       controller.addEventListener('selectstart', () => {
-        if (this.controller === controller) this.triggerHeld = true;
+        if (this.controller === controller && this.held) this.triggerHeld = true;
       });
       controller.addEventListener('selectend', () => {
         if (this.controller === controller) this.triggerHeld = false;
       });
+      controller.addEventListener('squeezestart', () => {
+        if (this.controller === controller && this.shovel && !this.held) this.grabShovel();
+      });
+      controller.addEventListener('squeezeend', () => {
+        if (this.controller === controller && this.held) this.returnShovel();
+      });
       controller.addEventListener('connected', (e) => {
+        if (e.data) controller.userData.inputSource = e.data;
         if (e.data && e.data.handedness === 'right') {
-          this.controller = controller;
-          this.grip = grip;
-          if (this.shovel && this.shovel.parent !== grip) grip.add(this.shovel);
-          grip.visible = true;
+          this.controller = controller; this.grip = grip;
+          if (this.shovel && !this.held) this.placeOnHip();
         }
       });
+      controller.addEventListener('disconnected', () => { controller.userData.inputSource = null; });
       controller.addEventListener('disconnected', () => {
         if (this.controller === controller) {
           this.triggerHeld = false;
-          this.controller = null;
-          this.grip = null;
+          if (this.held) this.returnShovel();
+          this.controller = null; this.grip = null;
         }
       });
       grip.visible = false;
     }
+    this.xrCamera = renderer.xr.getCamera(camera);
+    this.hipHolder = new Group();
+    this.hipHolder.position.set(0.27, -0.43, -0.30);
+    this.hipHolder.rotation.set(0.25, 0.1, -0.28);
+    this.xrCamera.add(this.hipHolder);
+
     const loader = new GLTFLoader();
-    loader.parse(
-      Uint8Array.from(atob(window.__SHOVEL_B64), c => c.charCodeAt(0)).buffer,
-      '',
-      (gltf) => {
-        const model = gltf.scene;
-        const bounds = new Box3().setFromObject(model);
-        const center = bounds.getCenter(new Vector3());
-        model.position.sub(center);
-        model.scale.setScalar(0.01); // source model is authored in centimetres
-        model.position.y = -0.385;
-        model.rotation.set(0, 0, 0);
-        model.traverse(o => {
-          if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
-        });
-        this.shovel = model;
-        if (this.grip) {
-          this.grip.add(model);
-          this.grip.visible = true;
-        }
-      },
-      (err) => console.error('Could not load VR shovel:', err)
-    );
+    loader.parse(Uint8Array.from(atob(window.__SHOVEL_B64), c => c.charCodeAt(0)).buffer, '', (gltf) => {
+      const model = gltf.scene;
+      const bounds = new Box3().setFromObject(model);
+      const center = bounds.getCenter(new Vector3());
+      model.position.sub(center);
+      model.scale.setScalar(0.01);
+      model.position.y = -0.385;
+      model.rotation.set(0, 0, 0);
+      model.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+      this.shovel = model;
+      this.placeOnHip();
+    }, (err) => console.error('Could not load VR shovel:', err));
+
     renderer.xr.addEventListener('sessionstart', () => {
       this.active = true;
       document.getElementById('vrBtn').textContent = 'EXIT VR';
-      this.hasPrevious = false;
-      UI.toast('VR ready — use the RIGHT controller trigger and move the shovel through the dirt.', 5000);
+      this.hasPrevious = false; this.moveX = 0; this.moveZ = 0; this.yaw = 0;
+      this.baseSpace = renderer.xr.getReferenceSpace();
+      // Shrink the world around the user's standing point: the player feels ~1.3x larger.
+      if (this.worldRoot) this.worldRoot.scale.setScalar(0.76);
+      if (this.shovel && !this.held) this.placeOnHip();
+      UI.toast('VR ready — left stick moves, right stick turns. Squeeze to grab the hip shovel; trigger to dig.', 5500);
     });
     renderer.xr.addEventListener('sessionend', () => {
-      this.active = false;
-      this.triggerHeld = false;
-      this.hasPrevious = false;
+      this.active = false; this.triggerHeld = false; this.hasPrevious = false;
+      this.baseSpace = null;
+      if (this.worldRoot) this.worldRoot.scale.setScalar(1);
+      if (this.shovel) this.placeOnHip();
       document.getElementById('vrBtn').textContent = 'VR MODE';
     });
     button.addEventListener('click', async () => {
       try {
-        if (renderer.xr.isPresenting) {
-          await renderer.xr.getSession().end();
-          return;
-        }
-        if (!this.shovel) {
-          UI.toast('The shovel is still loading. Try again in a moment.', 2500);
-          return;
-        }
-        const session = await navigator.xr.requestSession('immersive-vr', {
-          optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
-        });
+        if (renderer.xr.isPresenting) { await renderer.xr.getSession().end(); return; }
+        if (!this.shovel) { UI.toast('The shovel is still loading. Try again in a moment.', 2500); return; }
+        const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] });
         await renderer.xr.setSession(session);
-      } catch (err) {
-        console.warn('Unable to enter WebXR:', err);
-        UI.toast('Could not start VR. Check headset browser permissions and try again.', 4000);
-      }
+      } catch (err) { console.warn('Unable to enter WebXR:', err); UI.toast('Could not start VR. Check headset browser permissions and try again.', 4000); }
     });
   },
+  placeOnHip() {
+    if (!this.shovel || !this.hipHolder) return;
+    this.hipHolder.add(this.shovel);
+    this.shovel.position.set(0, 0, 0);
+    this.shovel.rotation.set(0, 0, 0);
+    this.held = false; this.triggerHeld = false;
+  },
+  grabShovel() {
+    if (!this.shovel || !this.grip) return;
+    this.grip.attach(this.shovel);
+    this.shovel.position.set(0, -0.12, -0.08);
+    this.shovel.rotation.set(-0.15, 0, 0);
+    this.held = true; this.hasPrevious = false;
+    UI.toast('Shovel grabbed — hold the trigger and scrape the blade through the dirt.', 2600);
+  },
+  returnShovel() {
+    if (!this.shovel) return;
+    this.placeOnHip();
+    this.hasPrevious = false;
+  },
   update(dt) {
-    if (!this.active || !this.grip || !this.shovel) return;
+    if (!this.active) return;
+    // Thumbsticks: left = smooth walk, right = snap turn. WebXR gamepads expose
+    // thumbsticks at axes 2/3 on common Quest controllers (fallback to 0/1).
+    let left = null, right = null;
+    for (const c of this.controllers) {
+      const src = c.userData && c.userData.inputSource;
+      const gp = src && src.gamepad;
+      if (!gp) continue;
+      const a = gp.axes || [];
+      const x = Math.abs(a[2] || 0) + Math.abs(a[3] || 0) > 0.08 ? 2 : 0;
+      if (src.handedness === 'left') left = { x: a[x] || 0, y: a[x + 1] || 0 };
+      if (src.handedness === 'right') right = { x: a[x] || 0, y: a[x + 1] || 0 };
+    }
+    const dead = 0.16;
+    if (left) {
+      let sx = Math.abs(left.x) < dead ? 0 : left.x;
+      let sy = Math.abs(left.y) < dead ? 0 : left.y;
+      const head = this.xrCamera;
+      const forward = new Vector3(0, 0, -1).applyQuaternion(head.quaternion); forward.y = 0; forward.normalize();
+      const side = new Vector3().crossVectors(forward, new Vector3(0, 1, 0)).normalize();
+      const speed = 4.0 * dt;
+      this.moveX += (side.x * sx - forward.x * sy) * speed;
+      this.moveZ += (side.z * sx - forward.z * sy) * speed;
+    }
+    this.turnCooldown = Math.max(0, this.turnCooldown - dt);
+    if (right && this.turnCooldown <= 0 && Math.abs(right.x) > 0.72) {
+      this.yaw -= Math.sign(right.x) * Math.PI / 6;
+      this.turnCooldown = 0.24;
+    }
+    this.applyReferenceOffset();
+    if (!this.held || !this.grip || !this.shovel) return;
     this.grip.updateMatrixWorld(true);
-    // The shovel blade is at the lower end of the model's handle.
     this.tip.set(0, -0.77, 0);
     this.grip.localToWorld(this.tip);
+    // Convert controller world coordinates back into the game's unscaled terrain space.
+    const worldScale = this.worldRoot ? this.worldRoot.scale.x : 1;
+    this.tip.divideScalar(worldScale || 1);
     if (this.hasPrevious) this.velocity.subVectors(this.tip, this.previousTip).divideScalar(Math.max(dt, 1e-4));
     else this.velocity.set(0, 0, 0);
-    this.previousTip.copy(this.tip);
-    this.hasPrevious = true;
+    this.previousTip.copy(this.tip); this.hasPrevious = true;
   }
 };
 
@@ -60583,7 +60679,7 @@ const DIG = {
 
   update(dt) {
     if (!Excavator.ready) return;
-    const usingVRShovel = VRTool.active && VRTool.triggerHeld && !!VRTool.shovel;
+    const usingVRShovel = VRTool.active && VRTool.shovelHeld && VRTool.triggerHeld && !!VRTool.shovel;
     const p = usingVRShovel ? VRTool.tip : Excavator.digPoint;
     const toolSpeed = usingVRShovel ? VRTool.velocity.length() : Excavator.tipVel.length();
     const h = Terrain.heightAt(p.x, p.z);
@@ -60931,6 +61027,7 @@ function step(dt, render) {
   VRTool.update(dt);
   Excavator.update(dt, Input.state);
   DIG.update(dt);
+  if (VRTool.active && VRTool.held) Dirt.shovelInteract(VRTool.tip, VRTool.velocity);
   Dirt.update(dt);
   if (Terrain.dirty) Terrain.rebuildSurface();
   Dust.update(dt);
@@ -60940,7 +61037,7 @@ function step(dt, render) {
   sun.target.position.set(Excavator.pos.x, 0, Excavator.pos.z);
   sun.target.updateMatrixWorld();
 
-  Cam.update(dt);
+  if (!VRTool.active) Cam.update(dt);
 
   // engine sound follows activity
   const throttle = clamp(
@@ -60965,7 +61062,7 @@ renderer.setAnimationLoop(frame);
 
 // test hooks (also lets automated tests pump fixed steps when RAF is throttled)
 window.__game = Object.assign(window.__game || {}, {
-  Input, Excavator, Dirt, Dust, DIG, Terrain, Cam, UI, SFX, VRTool, T, CFG,
+  Input, Excavator, Dirt, Dust, DIG, Terrain, Cam, UI, SFX, VRTool, xrRig, T, CFG,
   press: (code, down) => { Input.keys[code] = down; },
   pump: (n, dt = 1 / 60, render = false) => { for (let i = 0; i < n; i++) step(dt, render); },
   renderOnce: () => renderer.render(scene, camera),
